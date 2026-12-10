@@ -111,6 +111,9 @@ class FullRangeStaffManager {
         // Транспозиция партии в открытом файле: 0 - написано как звучит,
         // -9 - партия альта, -14 - тенора. От неё зависит сдвиг сопровождения
         this.fileTranspose = 0;
+        // Размеры, которые встретились в открытом MIDI-файле: если их
+        // несколько, над станом видно, что размер меняется по ходу пьесы
+        this.fileMeters = [];
         this.allTransposeShift = 0;      // на сколько сдвинули все ноты кнопками «Все вверх/вниз»
         this.selectedIds = [];
         this.selectionAnchorId = null;
@@ -2569,19 +2572,23 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
     }
     
     // Shift+Insert вставляет паузу перед выделенным элементом
-    insertRestBefore() {
+    // Пауза при наборе встаёт ПОСЛЕ выделенной ноты: так мелодия
+    // набирается слева направо. Без выделения - в конец мелодии
+    insertRestAfter() {
         const element = this.selectedElement();
-        const index = element ? this.notes.indexOf(element) : this.notes.length;
-        
+        const index = element
+            ? this.notes.indexOf(element) + 1
+            : this.notes.length;
+
         this.pushHistory();
         const restId = this.addRest(index, { silent: true });
         if (!restId) return false;
-        
+
         this.relayout();
         this.selectNote(restId);
         this.updateStatus(t('status.restInserted'));
         this.scheduleAutosave();
-        
+
         return true;
     }
     
@@ -3003,6 +3010,7 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
 
         // Транспозиция относилась к прежней партии: у новой будет своя
         this.fileTranspose = 0;
+        this.fileMeters = [];
 
         // Круги тоже считаем заново: мелодии прежней больше нет
         this.loopCount = 0;
@@ -3898,7 +3906,13 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
                 element.crossesBoundary = false;
                 if (element.hasBarLine) marks.set(element.id, 'barline');
             });
-            this.measureCount = this.notes.length ? marks.size + 1 : 0;
+            // Если черта стоит на последней ноте, лишнего такта в конце нет:
+            // так бывает в файлах, где черта есть и в конце пьесы
+            const lastElement = this.notes[this.notes.length - 1];
+            const lastHasBar = lastElement ? !!lastElement.hasBarLine : false;
+            this.measureCount = this.notes.length
+                ? marks.size + (lastHasBar ? 0 : 1)
+                : 0;
         }
         
         this.notes.forEach(element => {
@@ -3949,6 +3963,13 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
                 this.notationMarks.push(this.createRepeatSign(element, 'end', rightEdge, height));
             } else if (mark === 'barline' && !repeatStarts.has(Math.round(rightEdge))) {
                 this.notationMarks.push(this.createBarLine(element, rightEdge));
+            }
+
+            // Размер пишем в начале такта, как в нотах: две маленькие цифры
+            // одна над другой. Метка узкая и в раскладку не вмешивается
+            if (element.metre) {
+                const metreX = Math.round(element.x - slot / 2) + 1;
+                this.notationMarks.push(this.createMetreSign(element, metreX));
             }
             
             if (element.repeatStart) {
@@ -4008,6 +4029,26 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
 
             beat = end;
         });
+    }
+
+    // Размер такта: две цифры одна над другой, как в нотах. Высота цифр
+    // маленькая, поэтому метка не растягивает стан
+    createMetreSign(element, x) {
+        const sign = document.createElement('div');
+        sign.className = 'metre-sign fade-in';
+        sign.style.left = x + 'px';
+        // Две строки по 13px и отступы: центрируем знак по стану
+        sign.style.top = (STAFF_MAIN_TOP + (STAFF_MAIN_BOTTOM - STAFF_MAIN_TOP) / 2 - 14) + 'px';
+        const parts = String(element.metre || '').split('/');
+        sign.innerHTML = '<span>' + (parts[0] || '') + '</span><span>' + (parts[1] || '') + '</span>';
+        sign.title = t('metre.title', { meter: element.metre });
+        sign.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.selectNote(element.id);
+        });
+
+        this.systemContainer(element).appendChild(sign);
+        return sign;
     }
 
     createBarLine(element, x) {
@@ -4079,8 +4120,12 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
         const node = document.getElementById('measure-info');
         if (!node) return;
         
+        const changesMetre = this.notes.length && this.fileMeters && this.fileMeters.length > 1;
+
         node.textContent = this.notes.length
-            ? t('staff.measures', { signature: this.timeSignature, n: this.measureCount })
+            ? (changesMetre
+                ? t('staff.metreChanges', { list: this.fileMeters.join(' → '), n: this.measureCount })
+                : t('staff.measures', { signature: this.timeSignature, n: this.measureCount }))
             : t('staff.metre', { signature: this.timeSignature });
     }
     
@@ -4464,6 +4509,69 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
         this.updateStatus(t(mode === 'sharps' ? 'status.sharps' : 'status.flats'));
     }
     
+    // Диезы и бемоли для выделенных нот, а если ничего не выделено - для
+    // всей мелодии. Смешанные знаки в одной пьесе: каждая нота хранит
+    // своё написание, поэтому выбор можно делать по частям
+    convertAccidentalsMode(mode) {
+        if (mode !== 'sharps' && mode !== 'flats') return false;
+
+        const selection = this.selectedElements()
+            .filter(element => !element.isRest);
+        const targets = selection.length
+            ? selection
+            : this.notes.filter(element => !element.isRest);
+        if (!targets.length) return false;
+
+        this.pushHistory();
+        let changed = 0;
+
+        targets.forEach(element => {
+            const converted = this.convertNoteName(element.noteName, mode);
+            if (!converted) return;
+
+            const info = this.getNoteInfoByName(converted);
+            if (!info) return;
+            const position = this.positions.find(item => item.id === info.positionId);
+            if (!position || !element.element) return;
+
+            if (element.noteName !== converted) changed++;
+            element.noteName = converted;
+            element.displayName = info.displayName;
+            element.accidental = this.accidentalOf(info.displayName);
+            element.positionId = info.positionId;
+            element.y = position.y;
+            element.stemUp = position.y > STAFF_MIDDLE_LINE_Y;
+            element.fingering = info.fingering;
+            element.fingeringBase = info.fingering
+                ? info.fingering.replace(/_v\d+\.jpg$/, '') : null;
+            element.hasFingering = info.hasFingering;
+            element.variants = info.variants || 1;
+            element.currentVariant = Math.min(element.currentVariant || 1, element.variants);
+            if (element.fingeringBase) {
+                element.fingering = element.fingeringBase + '_v' +
+                    element.currentVariant + '.jpg';
+            }
+
+            element.element.style.top = position.y + 'px';
+            element.element.setAttribute('data-stem', element.stemUp ? 'up' : 'down');
+            const label = element.element.querySelector('.note-label');
+            if (label) label.textContent = this.displayNoteName(info.displayName);
+            this.refreshElement(element);
+        });
+
+        const selectedNote = this.notes.find(note => note.id === this.selectedNoteId);
+        if (selectedNote) {
+            document.getElementById('selected-note').textContent = selectedNote.isRest
+                ? t('rest.word') : selectedNote.displayName;
+            this.updateFingering(selectedNote);
+        }
+
+        this.relayout();
+        this.scheduleAutosave();
+        this.updateStatus(t(mode === 'sharps' ? 'status.sharps' : 'status.flats'));
+        return changed;
+    }
+
     // Энгармоническая замена: C#4 <-> Db4 и так далее
     convertNoteName(noteName, mode) {
         const replacements = {
@@ -4503,7 +4611,9 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
                 graceSlash: !!note.graceSlash,
                 hasBarLine: !!note.hasBarLine,
                 repeatStart: !!note.repeatStart,
-                repeatEnd: !!note.repeatEnd
+                repeatEnd: !!note.repeatEnd,
+                // Размер, который пишется в начале этого такта
+                metre: note.metre || null
             })),
             settings: {
                 imageSize: this.imageSize,
@@ -4642,6 +4752,8 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
             element.hasBarLine = !!item.hasBarLine;
             element.repeatStart = !!item.repeatStart;
             element.repeatEnd = !!item.repeatEnd;
+            // Размер над тактом: старый формат его не знал
+            element.metre = item.metre || null;
         });
         
         this.applySettings(data && data.settings);
@@ -4836,6 +4948,32 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
             return null;
         }
         
+        // Написание нот по ключу: в бемольных тональностях пишем бемолями,
+        // в диезных - диезами. Если знаков при ключе нет, остаётся
+        // настройка (сядем на текущий режим)
+        const midiFifths = parsed.keySignature &&
+            typeof parsed.keySignature.fifths === 'number'
+            ? parsed.keySignature.fifths : null;
+        const spellingMode = midiFifths === null
+            ? this.displayMode
+            : (midiFifths < 0 ? 'flats' : (midiFifths > 0 ? 'sharps' : this.displayMode));
+        if (spellingMode === 'flats') {
+            converted.elements.forEach(element => {
+                if (element.isRest) return;
+                element.noteName = this.convertNoteName(element.noteName, 'flats');
+                element.displayName = element.noteName;
+            });
+        }
+        this.displayMode = spellingMode;
+
+        // Размер может меняться по ходу пьесы: тогда тактовые черты пришли
+        // из файла (hasBarLine), и стан рисует их в ручном режиме. Режим
+        // ставим до разметки, чтобы не перерисовывать стан лишний раз
+        this.barLineMode = (converted.stats && converted.stats.variableMeter) ? 'manual' : 'auto';
+        const modeRadio = document.querySelector(
+            'input[name="barline-mode"][value="' + this.barLineMode + '"]');
+        if (modeRadio) modeRadio.checked = true;
+
         this.applyMelody({
             elements: converted.elements,
             settings: {
@@ -4862,6 +5000,10 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
         // записана для выбранного инструмента, аккомпанемент концертный
         this.fileTranspose = instrumentShift ? this.clampShift(instrumentShift) : 0;
 
+        // Размеры файла: разметка стана их не знает, ставим после неё
+        this.fileMeters = (converted.stats && converted.stats.meters) || [];
+        if (this.fileMeters.length > 1) this.updateMeasureInfo();
+
         // Инструмент выбран заранее (альт, тенор): сопровождение из MIDI
         // звучит вместе с мелодией и получает тот же сдвиг. Связь при этом
         // включаем заново: прежний ручной 0 к новой пьесе не относится
@@ -4883,6 +5025,28 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
         return converted;
     }
     
+    // Размер из файла: если такого нет в списке приложения (2/2 и подобные),
+    // показываем ближайший по длине такта
+    applyFileTimeSignature(signature) {
+        if (!signature) return;
+        const text = String(signature);
+        const select = document.getElementById('time-signature');
+        const known = select &&
+            Array.prototype.some.call(select.options, option => option.value === text);
+
+        if (known) {
+            this.setTimeSignature(text);
+            return;
+        }
+
+        const parts = text.split('/');
+        const beats = (Number(parts[0]) || 4) * 4 / (Number(parts[1]) || 4);
+        const fallback = beats >= 6 ? '6/8' : beats >= 4 ? '4/4' : beats >= 3 ? '3/4' : '2/4';
+        const fallbackKnown = select &&
+            Array.prototype.some.call(select.options, option => option.value === fallback);
+        if (fallbackKnown) this.setTimeSignature(fallback);
+    }
+
     // Темп и размер такта из файла переносим, если приложение их поддерживает
     applyMidiSettings(converted) {
         if (converted.tempoBpm) {
@@ -4891,12 +5055,7 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
         
         const signature = converted.timeSignature;
         if (!signature) return;
-        
-        const text = signature.numerator + '/' + signature.denominator;
-        const select = document.getElementById('time-signature');
-        const known = select && Array.prototype.some.call(select.options, option => option.value === text);
-        
-        if (known) this.setTimeSignature(text);
+        this.applyFileTimeSignature(signature.numerator + '/' + signature.denominator);
     }
     
     // Что сказать о загруженном файле: сколько нот, одноголосый ли он,
@@ -4913,6 +5072,11 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
         
         if (converted.shift) text += t('midi.shifted', { semitones: converted.shift });
         if (stats.skipped) text += t('midi.skipped', { n: stats.skipped });
+        // Размер меняется внутри пьесы: об этом стоит сказать, иначе
+        // «Размер: 4/4» рядом с разными по длине тактами выглядит ошибкой
+        if (stats.variableMeter && stats.meters && stats.meters.length) {
+            text += t('midi.meterChanges', { list: stats.meters.join(' → ') });
+        }
         
         return text;
     }
@@ -6327,6 +6491,9 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
                 saxShift: this.saxShift,
                 soundingNames: this.soundingNames,
                 keyFifths: this.keyFifths,
+                // Темп едет в файл и в стандартном <sound tempo>,
+                // и в расширениях: при открытии вернётся сохранённый
+                tempo: this.tempo,
                 // Партии сопровождения пишутся уже в звучащей высоте: сдвиг
                 // вложен в сами ноты, поэтому в настройках остаётся 0.
                 // Иначе при открытии файла сдвиг применился бы второй раз
@@ -6834,13 +7001,31 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
             if (item.tiedToNext) element.tiedToNext = true;
             if (item.slurStart) element.slurStart = true;
             if (item.slurEnd) element.slurEnd = true;
+            // Тактовая черта и подпись размера из файла: в MusicXML такты
+            // заданы явно, поэтому стан повторяет их один в один
+            if (item.hasBarLine) element.hasBarLine = true;
+            if (item.metre) element.metre = item.metre;
         });
+
+        // Размер меняется по ходу пьесы: черты пришли из файла, стан рисует
+        // их в ручном режиме. Ставим до разметки, чтобы не перерисовывать дважды
+        const changesMetre = (parsed.metres || []).length > 1;
+        if (changesMetre) {
+            this.barLineMode = 'manual';
+            const metreRadio = document.querySelector(
+                'input[name="barline-mode"][value="manual"]');
+            if (metreRadio) metreRadio.checked = true;
+        }
 
         // Одна перерисовка на весь файл и одна запись автосохранения
         this.relayout();
         this.scheduleAutosave();
 
         this.loading = false;
+
+        // Размеры файла: надпись над станом говорит, что размер меняется
+        this.fileMeters = changesMetre ? parsed.metres : [];
+        if (this.fileMeters.length > 1) this.updateMeasureInfo();
 
         // Транспозиция выбранной партии: нужна для сдвига сопровождения
         this.fileTranspose = Number(parsed.transpose) || 0;
@@ -6868,8 +7053,11 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
 
         if (this.afterShiftChange) this.afterShiftChange();
 
-        if (parsed.tempo) this.setTempo(parsed.tempo);
-        if (parsed.timeSignature) this.setTimeSignature(parsed.timeSignature);
+        // Темп: стандартное поле файла, иначе - наше расширение
+        const fileTempo = parsed.tempo ||
+            (settings && typeof settings.tempo === 'number' ? settings.tempo : 0);
+        if (fileTempo) this.setTempo(fileTempo);
+        this.applyFileTimeSignature(parsed.timeSignature);
 
         // Тональность из файла: нужна, чтобы записать её обратно правильно
         if (typeof parsed.fifths === 'number') this.keyFifths = parsed.fifths;
@@ -7106,10 +7294,18 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     
     // Паузы
+    // Диезы и бемоли: выделенные ноты, а без выделения - вся мелодия
+    document.getElementById('btn-accidentals-sharps').addEventListener('click', () => {
+        staffManager.convertAccidentalsMode('sharps');
+    });
+    document.getElementById('btn-accidentals-flats').addEventListener('click', () => {
+        staffManager.convertAccidentalsMode('flats');
+    });
+
     document.getElementById('btn-add-rest').addEventListener('click', () => {
-        // Если нота выделена, пауза встаёт перед ней: так удобнее
-        // набирать. Без выделения - в конец мелодии
-        staffManager.insertRestBefore();
+        // Если нота выделена, пауза встаёт после неё: набираем слева
+        // направо. Без выделения - в конец мелодии
+        staffManager.insertRestAfter();
         });
     
     // Темп и воспроизведение
@@ -7641,7 +7837,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (event.key === 'Insert') {
             event.preventDefault();
             if (event.shiftKey) {
-                staffManager.insertRestBefore();
+                staffManager.insertRestAfter();
             } else {
                 staffManager.insertNoteBefore();
             }

@@ -199,6 +199,17 @@
         return measures;
     }
 
+    // Какой знак альтерации рисовать: имя элемента <accidental>
+    function accidentalXmlName(noteName) {
+        var pitch = pitchOf(noteName);
+        if (!pitch) return '';
+        if (pitch.alter === 1) return 'sharp';
+        if (pitch.alter === 2) return 'double-sharp';
+        if (pitch.alter === -1) return 'flat';
+        if (pitch.alter === -2) return 'flat-flat';
+        return '';
+    }
+
     function durationXml(element, type) {
         var ticks = Math.round(beatsOf(element) * DIVISIONS);
         if (ticks <= 0) ticks = DIVISIONS;
@@ -256,6 +267,14 @@
         notes.push(indent + '    <voice>1</voice>');
         if (duration.typeXml) notes.push(indent + '    ' + duration.typeXml.trim());
         if (duration.dotXml) notes.push(indent + '    ' + duration.dotXml.trim());
+
+        // Знак альтерации пишем явно: чужие программы нарисуют именно его,
+        // а не тот, что подсказывает ключ. Так в одной пьесе могут ужиться
+        // диезы и бемоли
+        var accidentalName = accidentalXmlName(element.noteName);
+        if (accidentalName) {
+            notes.push(indent + '    <accidental>' + accidentalName + '</accidental>');
+        }
 
         var tuplet = element.tuplet;
         if (tuplet && tuplet.actual && tuplet.normal) {
@@ -355,6 +374,9 @@
         field('sax-fingering-accompaniment-linked',
             settings.accompanimentShiftLinked === false ? 'false' : 'true');
         field('sax-fingering-set', meta.fingeringSet || '');
+        // Темп дублируем в расширениях: стандартный <sound tempo> может
+        // не дойти (чужой редактор), а свой файл должен помнить темп
+        field('sax-fingering-tempo', settings.tempo);
 
         var out = [
             '    <identification>',
@@ -554,9 +576,26 @@
             out.push('        <measure number="' + (measureIndex + 1) + '">');
 
             if (measureIndex === 0) {
-                attributesXml(settings, options.timeSignature, settings.saxShift, settings.keyFifths)
+                // Первый такт: размер берём из файла, если он известен
+                var firstMetre = measure[0] && measure[0].metre;
+                attributesXml(settings, firstMetre || options.timeSignature,
+                    settings.saxShift, settings.keyFifths)
                     .forEach(function (line) { out.push(line); });
                 tempoXml(options.tempo).forEach(function (line) { out.push(line); });
+            } else {
+                // Смена размера: пишем <time>, иначе такты в файле разъедутся
+                var changeMetre = measure[0] && measure[0].metre;
+                if (changeMetre) {
+                    var metreParts = String(changeMetre).split('/');
+                    out.push('            <attributes>');
+                    out.push('                <time>');
+                    out.push('                    <beats>' +
+                        (Number(metreParts[0]) || 4) + '</beats>');
+                    out.push('                    <beat-type>' +
+                        (Number(metreParts[1]) || 4) + '</beat-type>');
+                    out.push('                </time>');
+                    out.push('            </attributes>');
+                }
             }
 
             // Левая черта вольты идёт до нот: иначе при чтении номер не привяжется
@@ -802,6 +841,7 @@
             else if (name === 'sax-fingering-sounding-names') settings.soundingNames = value === 'true';
             else if (name === 'sax-fingering-accompaniment-shift') settings.accompanimentShift = Number(value);
             else if (name === 'sax-fingering-accompaniment-linked') settings.accompanimentShiftLinked = value === 'true';
+            else if (name === 'sax-fingering-tempo') settings.tempo = Number(value);
             else if (name === 'sax-fingering-set') meta.fingeringSet = value;
             else if (name === 'sax-fingering-model') meta.model = Number(value);
             else if (name === 'sax-fingering-version') meta.version = value;
@@ -844,7 +884,12 @@
         var beats = textOf(body, 'beats');
         var beatType = textOf(body, 'beat-type');
         // Темп и тональность бывают только в одной из партий, поэтому ищем и в файле
-        var tempoMatch = /<sound[^>]*tempo="([\d.]+)"/.exec(body) || /<sound[^>]*tempo="([\d.]+)"/.exec(text);
+        // Темп: у своих файлов есть <sound tempo>, у чужих бывает только
+        // <metronome><per-minute>: читаем оба, иначе темп теряется
+        var tempoMatch = /<sound[^>]*tempo="([\d.]+)"/.exec(body) ||
+            /<sound[^>]*tempo="([\d.]+)"/.exec(text) ||
+            /<per-minute>([\d.]+)<\/per-minute>/.exec(body) ||
+            /<per-minute>([\d.]+)<\/per-minute>/.exec(text);
 
         var fifthsMatch = /<fifths>(-?\d+)<\/fifths>/.exec(body) || /<fifths>(-?\d+)<\/fifths>/.exec(text);
 
@@ -1030,6 +1075,46 @@
         // иначе стан короче сопровождения
         if (walked.endBeat - cursor > 0.01) pushRest(walked.endBeat - cursor);
 
+        // Тактовые черты и подписи размера из файла. В MusicXML такты заданы
+        // явно, поэтому стан повторяет их один в один: размер пишется в начале
+        // и там, где меняется, а концы тактов помечаются для ручного режима
+        (function applyFileMeasures() {
+            if (!elements.length) return;
+
+            var positions = [];
+            var position = 0;
+            elements.forEach(function (element) {
+                var beats = Number(element.beats);
+                if (!(beats > 0)) beats = 0;
+                positions.push({ element: element, start: position, end: position + beats });
+                position += beats;
+            });
+
+            // Конец каждого такта - на элементе, который до него дотянулся
+            var measureEnd = 0;
+            (walked.measureLengths || []).forEach(function (length) {
+                measureEnd += length;
+                for (var i = 0; i < positions.length; i++) {
+                    var mark = positions[i];
+                    if (Math.abs(mark.end - measureEnd) < 0.01) {
+                        mark.element.hasBarLine = true;
+                        break;
+                    }
+                    if (mark.end > measureEnd + 0.01) break;
+                }
+            });
+
+            // Подписи размера: первый такт и каждая смена
+            (walked.metreChanges || []).forEach(function (change) {
+                for (var i = 0; i < positions.length; i++) {
+                    if (positions[i].start >= change.startBeat - 0.01) {
+                        positions[i].element.metre = change.metre;
+                        break;
+                    }
+                }
+            });
+        })();
+
 
         return {
             elements: elements,
@@ -1037,6 +1122,8 @@
             timeSignature: (beats && beatType) ? (beats + '/' + beatType) : '',
             fifths: fifthsMatch ? Number(fifthsMatch[1]) : null,
             partCount: parts.length,
+            // Размеры файла без повторов: по ним решается ручной режим черт
+            metres: walked.metres || [],
             // Транспозиция выбранной партии: сколько она звучит относительно
             // написанного (у альта -9). Нужна, чтобы сопровождение встало
             // на своё место: аккомпанемент концертный, мелодия - как написана
@@ -1226,6 +1313,10 @@
         var hasTime = false;
         var measureStart = 0;
         var measureLengths = [];
+        // Размеры файла: в MusicXML такт может менять размер по ходу пьесы
+        var metres = [];
+        var metreChanges = [];
+        var previousMetre = null;
         var items = [];
         var octaveShift = 0;
         var pendingVolta = null;   // номер концовки, объявленной перед нотами
@@ -1239,6 +1330,14 @@
             if (times) {
                 measureBeats = Number(times[1]) * 4 / Number(times[2]);
                 hasTime = true;
+
+                // Подпись размера: в начале и на каждой смене
+                var metre = times[1] + '/' + times[2];
+                if (metres.indexOf(metre) < 0) metres.push(metre);
+                if (previousMetre === null || previousMetre !== metre) {
+                    metreChanges.push({ startBeat: measureStart, metre: metre });
+                }
+                previousMetre = metre;
             }
 
             var inMeasure = [];
@@ -1434,6 +1533,9 @@
             divisions: divisions,
             measureCount: measures.length,
             measureLengths: measureLengths,
+            // Размеры и их смены: по ним стан рисует подписи и черты
+            metres: metres,
+            metreChanges: metreChanges,
             endBeat: measureStart
         };
     }
