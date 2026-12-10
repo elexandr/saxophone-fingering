@@ -3839,10 +3839,54 @@ document.getElementById('count-in-on').addEventListener('change', (e) => {
             'F#6': { positionId: 32, displayName: 'F#6', hasFingering: true, fingering: '090_F#6_Gb6_v1.jpg', variants: 1 },
             'Fb6': { positionId: 32, displayName: 'Fb6', hasFingering: false, fingering: null, variants: 1 }
         });
-        
+
+        // Аппликатура зависит от высоты, а не от написания: C#6 и Db6 звучат
+        // одинаково, значит и палец тот же. В таблице файлов аппликатура
+        // записана только под одним из написаний, поэтому раскладываем её
+        // по двойникам и добираем недостающие написания (например Gb6)
+        if (!this._enharmonicsReady) {
+            this._enharmonicsReady = true;
+            this.prepareEnharmonicNotes();
+        }
+
         return noteMap[noteName] || { positionId: 1, displayName: noteName, hasFingering: false, fingering: null, variants: 1 };
     }
     
+    // Обычные энгармонические пары: C#/Db, D#/Eb, F#/Gb, G#/Ab, A#/Bb.
+    // Редкие написания (B#5, Cb4, E#6, Fb6) и новые имена не трогаем:
+    // в таблице аппликатур их намеренно нет
+    prepareEnharmonicNotes() {
+        const map = this._noteMap;
+        if (!map) return;
+
+        const pairs = [
+            ['C#', 'Db'],
+            ['D#', 'Eb'],
+            ['F#', 'Gb'],
+            ['G#', 'Ab'],
+            ['A#', 'Bb']
+        ];
+
+        pairs.forEach(pair => {
+            for (let octave = 1; octave <= 7; octave++) {
+                const sharp = map[pair[0] + octave];
+                const flat = map[pair[1] + octave];
+                if (!sharp || !flat) continue;
+
+                const source = (sharp.hasFingering && sharp.fingering) ? sharp
+                    : ((flat.hasFingering && flat.fingering) ? flat : null);
+                if (!source) continue;
+
+                [sharp, flat].forEach(info => {
+                    if (info.hasFingering && info.fingering) return;
+                    info.hasFingering = true;
+                    info.fingering = source.fingering;
+                    info.variants = source.variants || 1;
+                });
+            }
+        });
+    }
+
     // === Тактовые черты, размер такта и реприза ===
     
     // Длительность элемента в четвертях
